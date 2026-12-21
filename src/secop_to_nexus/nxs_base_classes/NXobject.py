@@ -41,6 +41,8 @@ class NXobject:
         """Walk the object tree and wire up parent/_name on all NXobject children.
 
         Call this on the tree root before get_path()/NXreference resolution.
+        Also stamps ``@target`` on every group or dataset targeted by a child
+        ``NXreference`` so internal links conform to NeXus link rules.
         """
         for f in dataclasses.fields(self):
             if f.name in _INTERNAL_FIELDS:
@@ -56,6 +58,47 @@ class NXobject:
                         item._name = key
                         item.parent = self
                         item.finalize()
+        if self.parent is None:
+            self._stamp_link_targets()
+
+    def _find_dataset(self, name: str) -> Optional[NXdtype]:
+        if name in self.extra_fields and isinstance(self.extra_fields[name], NXdtype):
+            return self.extra_fields[name]
+        for f in dataclasses.fields(self):
+            if f.name in _INTERNAL_FIELDS or f.metadata.get("kind") == "attribute":
+                continue
+            val = getattr(self, f.name)
+            if isinstance(val, NXdtype) and f.metadata.get("nx_name", f.name) == name:
+                return val
+            if isinstance(val, dict) and name in val and isinstance(val[name], NXdtype):
+                return val[name]
+        return None
+
+    def _stamp_link_targets(self) -> None:
+        for f in dataclasses.fields(self):
+            if f.name in _INTERNAL_FIELDS or f.metadata.get("kind") == "attribute":
+                continue
+            value = getattr(self, f.name)
+            if isinstance(value, NXreference):
+                self._stamp_reference(value)
+            elif isinstance(value, NXobject):
+                value._stamp_link_targets()
+            elif isinstance(value, dict):
+                for item in value.values():
+                    if isinstance(item, NXreference):
+                        self._stamp_reference(item)
+                    elif isinstance(item, NXobject):
+                        item._stamp_link_targets()
+
+    @staticmethod
+    def _stamp_reference(ref: NXreference) -> None:
+        path = ref.resolve()
+        if ref.field is None:
+            ref.target.extra_attrs["target"] = path
+        else:
+            dataset = ref.target._find_dataset(ref.field)
+            if dataset is not None:
+                dataset.attrs["target"] = path
 
     def get_path(self) -> str:
         """Absolute HDF5 path; the tree root corresponds to the file root ''."""

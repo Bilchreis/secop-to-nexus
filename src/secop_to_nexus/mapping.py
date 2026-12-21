@@ -9,7 +9,7 @@ Layout (one SEC node per file)::
         description                    node description
         firmware                       NXprogram, program = node firmware
         fabrication                    NXfabrication, vendor = node implementor
-        secop_description              NXnote   raw describe message (JSON)
+        secop_description              NXcollection  raw describe message (JSON)
         <module>                       NXsensor (Readable)
                                        NXactuator (Writable, Drivable)
                                        NXcollection (anything else)
@@ -21,7 +21,9 @@ Layout (one SEC node per file)::
             implementation             NXprogram, program = implementation
     /entry/sample                      NXsample  only if a meaning belongs to it
         <quantity>_env                 NXenvironment, links to the modules
-        <quantity>_log                 link to the most important measuring log
+        temperature                    link to temperature value dataset
+        magnetic_field                 link to magnetic_field NXlog
+        <quantity>_log                 link to other measuring logs
         <quantity>                     link to its field, if it never changed
 
 Each module with a numeric ``value`` gets one NXdata group ``data`` next to
@@ -67,7 +69,6 @@ from secop_to_nexus.nxs_base_classes import (
     NXfabrication,
     NXinstrument,
     NXlog,
-    NXnote,
     NXobject,
     NXprogram,
     NXroot,
@@ -75,10 +76,12 @@ from secop_to_nexus.nxs_base_classes import (
     NXsensor,
 )
 from secop_to_nexus.nxs_base_classes.NXdtypes import (
+    NX_BOOLEAN,
     NX_CHAR,
     NX_DATE_TIME,
     NX_FLOAT,
     NX_INT,
+    NX_INT8,
     NXdtype,
 )
 from secop_to_nexus.nxs_base_classes.NXreference import NXreference
@@ -153,7 +156,7 @@ class _SampleLink:
     meaning: Meaning
     module: str
     group: NXobject
-    log: NXlog | None
+    log: NXlog | NXcollection | None
     field: str | None = None  # name of the field in group, if there is no log
 
 
@@ -249,6 +252,57 @@ def _is_text(column: NXdtype) -> bool:
     return isinstance(column, NX_CHAR) and "secop_encoding" not in column.attrs
 
 
+def _is_json_encoded(column: NXdtype) -> bool:
+    """True when the column stores JSON-encoded structured/ragged values."""
+    return isinstance(column, NX_CHAR) and column.attrs.get("secop_encoding") == "json"
+
+
+def _to_collection_log(nxlog: NXlog) -> NXcollection:
+    """Store a non-numeric time series in an NXcollection instead of NXlog."""
+    coll = NXcollection()
+    if nxlog.time is not None:
+        coll.extra_fields["time"] = nxlog.time
+    if nxlog.value is not None:
+        coll.extra_fields["value"] = nxlog.value
+    if nxlog.description is not None:
+        coll.extra_fields["description"] = nxlog.description
+    return coll
+
+
+def _package_log(nxlog: NXlog) -> NXlog | NXcollection:
+    """Convert non-NX_NUMBER columns so every NXlog/value satisfies NX_NUMBER."""
+    col = nxlog.value
+    if col is not None and _is_json_encoded(col):
+        return _to_collection_log(nxlog)
+    if isinstance(col, NX_BOOLEAN):
+        nxlog.value = NX_INT8(
+            np.asarray(col.value, dtype=np.int8),
+            units=col.units,
+            attrs=dict(col.attrs),
+            array=True,
+        )
+    return nxlog
+
+
+def _can_collapse_to_field(
+    group: NXobject, name: str, reserved: set[str], col: NXdtype
+) -> bool:
+    """Whether a constant parameter may become a plain field on ``group``.
+
+    ``NXsensor/value`` is typed ``NX_FLOAT`` in NeXus, so non-float constant
+    ``value`` parameters on an ``NXsensor`` stay in ``value_log``.
+    """
+    if name in reserved:
+        return False
+    if (
+        isinstance(group, NXsensor)
+        and name == "value"
+        and not isinstance(col, NX_FLOAT)
+    ):
+        return False
+    return _constant(col)
+
+
 def _secop_attrs(properties: Mapping[str, Any], mapped: set[str]) -> dict[str, Any]:
     """``@secop_<name>`` attributes for the node/module properties that have
     no NeXus field: strings, numbers and lists of strings as they are,
@@ -272,10 +326,14 @@ def _field_names(group: NXobject) -> set[str]:
     return (names - {"value"}) | {PLOT_NAME}
 
 
-def _plot(module: str, value_log: NXlog | None) -> NXdata | None:
+def _plot(module: str, value_log: NXlog | NXcollection | None) -> NXdata | None:
     """NXdata of a module: its value over time, as links into value_log;
-    None if the value is not numeric."""
-    if value_log is None or not isinstance(value_log.value, (NX_FLOAT, NX_INT)):
+    None if the value is not numeric or never changed."""
+    if (
+        not isinstance(value_log, NXlog)
+        or not isinstance(value_log.value, (NX_FLOAT, NX_INT, NX_INT8))
+        or _constant(value_log.value)
+    ):
         return None
     value, time = value_log.value, value_log.time
     # attributes on the log datasets; the links in NXdata share them
@@ -355,7 +413,12 @@ def _build_sample(
         if measuring:
             best = max(measuring, key=lambda i: i.meaning.importance)
             if best.log is not None:
-                sample.extra_groups[f"{quantity}_log"] = NXreference(best.log)
+                if quantity == "temperature":
+                    sample.extra_fields["temperature"] = NXreference(best.log, "value")
+                elif quantity == "magnetic_field" and isinstance(best.log, NXlog):
+                    sample.extra_groups["magnetic_field"] = NXreference(best.log)
+                else:
+                    sample.extra_groups[f"{quantity}_log"] = NXreference(best.log)
             else:
                 sample.extra_fields[quantity] = NXreference(best.group, best.field)
     return sample
@@ -409,11 +472,13 @@ def build_nexus_tree(
             {"modules", "equipment_id", "description", "firmware", "implementor"},
         )
     )
-    instrument.extra_groups["secop_description"] = NXnote(
-        type=NX_CHAR("application/json"),
-        description=NX_CHAR("SECoP describe message of the SEC node"),
-        data=NX_CHAR(json.dumps(node)),
+    secop_description = NXcollection()
+    secop_description.extra_fields["type"] = NX_CHAR("application/json")
+    secop_description.extra_fields["description"] = NX_CHAR(
+        "SECoP describe message of the SEC node"
     )
+    secop_description.extra_fields["data"] = NX_CHAR(json.dumps(node))
+    instrument.collections["secop_description"] = secop_description
 
     sample_links: list[_SampleLink] = []
     plotted: list[str] = []  # modules that have an NXdata group
@@ -433,14 +498,22 @@ def build_nexus_tree(
                 pname, accessible, ts, values, t0
             ).items():
                 name = logname.removesuffix("_log")
-                if name not in reserved and _constant(nxlog.value):
+                if _can_collapse_to_field(group, name, reserved, nxlog.value):
                     group.extra_fields[name] = _field(nxlog, float(ts[0]))
                 elif _is_text(nxlog.value):
-                    continue  # NXlog holds numbers: no log of changing text
-                elif logname == "value_log" and isinstance(group, NXsensor):
-                    group.value_log = nxlog
+                    if not _constant(nxlog.value):
+                        continue  # NXlog holds numbers: no log of changing text
+                    group.extra_groups[logname] = _to_collection_log(nxlog)
                 else:
-                    group.extra_groups[logname] = nxlog
+                    packaged = _package_log(nxlog)
+                    if (
+                        logname == "value_log"
+                        and isinstance(group, NXsensor)
+                        and isinstance(packaged, NXlog)
+                    ):
+                        group.value_log = packaged
+                    else:
+                        group.extra_groups[logname] = packaged
             # SECoP 2: a meaning may also sit on a single parameter
             p_meaning = Meaning.parse(accessible.get("meaning"))
             if p_meaning and p_meaning.belongs_to == "sample":
@@ -500,10 +573,11 @@ def build_nexus_tree(
     if sample_links:
         sample = _build_sample(sample_links, equipment_id, node_description)
         entry.samples["sample"] = sample
-        # modules whose value is the sample's <quantity>_log
+        # modules whose log is linked as a main sample quantity
+        sample_refs = (*sample.extra_groups.values(), *sample.extra_fields.values())
         main_modules = [
             link.module
-            for ref in sample.extra_groups.values()
+            for ref in sample_refs
             for link in sample_links
             if isinstance(ref, NXreference) and link.log is ref.target
         ]

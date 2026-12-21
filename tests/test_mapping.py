@@ -93,7 +93,7 @@ def test_modules_classified_by_interface_class(nxs):
         "field": "NXsensor",
         "spectrum": "NXsensor",
         "io": "NXcollection",
-        "secop_description": "NXnote",
+        "secop_description": "NXcollection",
         "firmware": "NXprogram",
     }
     assert _str(nxs[f"{INST}/name"]) == "cryo7.example.org"
@@ -183,7 +183,24 @@ def test_constant_parameter_becomes_field(tmp_path, cryostat):
         assert group["status"][()] == 100
         assert _str(group["status_text"]) == "at target"
         assert json.loads(_str(group["_pid"])) == {"p": 2.5, "i": 3.0}
-        np.testing.assert_array_equal(f[f"{INST}/spectrum/value"][()], [1, 2, 3])
+        # spectrum is an NXsensor with integer value: stays in value_log (NXsensor/value is NX_FLOAT)
+        spectrum = f[f"{INST}/spectrum"]
+        assert "value" not in spectrum and "data" not in spectrum
+        assert spectrum["value_log"].attrs["NX_class"] == "NXlog"
+        assert spectrum["value_log/value"].dtype == np.int64
+        np.testing.assert_array_equal(spectrum["value_log/value"][()], 3 * [[1, 2, 3]])
+
+
+def test_changing_boolean_stored_as_int8_in_nxlog(tmp_path, cryostat):
+    path = tmp_path / "bool_log.nxs"
+    t = T0 + np.arange(3.0)
+    write_nexus(path, cryostat, {"T_reg": {"_heater_on": (t, [False, True, False])}})
+    with h5py.File(path, "r") as f:
+        log = f[f"{INST}/T_reg/_heater_on_log"]
+        assert log.attrs["NX_class"] == "NXlog"
+        assert log["value"].dtype == np.int8
+        assert log["value"][()].tolist() == [0, 1, 0]
+        assert json.loads(log["value"].attrs["secop_datainfo"])["type"] == "bool"
 
 
 def test_node_and_module_properties(tmp_path, cryostat):
@@ -334,12 +351,40 @@ def test_sample_environment_links(nxs):
         "T_vti": "/entry/instrument/T_vti",
     }
     assert env["T_reg"].attrs["NX_class"] == "NXactuator"
+    assert env["T_reg"].attrs["target"] == "/entry/instrument/T_reg"
     # highest importance measuring module, never the regulation one
-    link = sample.get("temperature_log", getlink=True)
-    assert link.path == "/entry/instrument/T_sample/value_log"
-    np.testing.assert_allclose(sample["temperature_log/value"][()], [3.8, 4.0])
+    assert "temperature_log" not in sample
+    link = sample.get("temperature", getlink=True)
+    assert link.path == "/entry/instrument/T_sample/value_log/value"
+    assert (
+        sample["temperature"].attrs["target"]
+        == "/entry/instrument/T_sample/value_log/value"
+    )
+    np.testing.assert_allclose(sample["temperature"][()], [3.8, 4.0])
     # belongs_to defaults to "other": the field probe is not a sample environment
     assert "magnetic_field_env" not in sample
+
+
+def test_sample_magnetic_field_links_without_deprecated_suffix(tmp_path, cryostat):
+    cryostat["modules"]["field"]["meaning"] = {
+        "function": "magneticfield",
+        "importance": 30,
+        "belongs_to": "sample",
+    }
+    path = tmp_path / "bfield.nxs"
+    t = T0 + np.arange(2.0)
+    write_nexus(path, cryostat, {"field": {"value": (t, [0.1, 0.2])}})
+    with h5py.File(path, "r") as f:
+        sample = f["entry/sample"]
+        assert "magnetic_field_log" not in sample
+        link = sample.get("magnetic_field", getlink=True)
+        assert link.path == "/entry/instrument/field/value_log"
+        assert (
+            sample["magnetic_field"].attrs["target"]
+            == "/entry/instrument/field/value_log"
+        )
+        np.testing.assert_allclose(sample["magnetic_field/value"][()], [0.1, 0.2])
+        assert f[INST].attrs["default"] == "field"
 
 
 def test_no_sample_without_sample_meanings(tmp_path):
@@ -366,10 +411,14 @@ def test_shall_node_ragged_arrays_fall_back_to_json(tmp_path):
         group = f[f"{INST}/mass_spec"]
         assert group.attrs["NX_class"] == "NXsensor"
         assert group["value_log/value"].shape == (2, 2)
+        assert group["_mass_log"].attrs["NX_class"] == "NXcollection"
+        assert group["_mass_log/time"].attrs["start"] == "2025-10-09T08:53:20+00:00"
+        assert group["_mass_log/value"].attrs["secop_encoding"] == "json"
         assert [json.loads(v) for v in _strs(group["_mass_log/value"])] == [
             [1.0, 2.0],
             [3.0, 4.0, 5.0],
         ]
+        assert group["_mid_descriptor_log"].attrs["NX_class"] == "NXcollection"
         assert json.loads(_strs(group["_mid_descriptor_log/value"])[0])["mass"] == [
             28.0
         ]
@@ -428,6 +477,8 @@ def test_readable_plot_links_into_value_log(nxs):
     assert _str(plot["title"]) == "T_sample"
     assert plot.get("value", getlink=True).path == f"/{INST}/T_sample/value_log/value"
     assert plot.get("time", getlink=True).path == f"/{INST}/T_sample/value_log/time"
+    assert plot["value"].attrs["target"] == f"/{INST}/T_sample/value_log/value"
+    assert plot["time"].attrs["target"] == f"/{INST}/T_sample/value_log/time"
     assert plot["value"].attrs["long_name"] == "T_sample:value (K)"
     assert plot["time"].attrs["long_name"] == "time since start_time (s)"
     assert nxs[f"{INST}/T_sample"].attrs["default"] == "data"

@@ -10,6 +10,7 @@ from secop_to_nexus.nxs_base_classes.NXdtypes import (
     NX_DATE_TIME,
     NX_FLOAT,
     NX_INT,
+    NX_INT8,
     NX_POSINT,
     NX_UINT,
     Placeholder,
@@ -51,6 +52,7 @@ class TestDtypes:
     def test_uint_posint_boolean_tokens(self):
         assert NX_UINT(1).to_dict()["@dtype"] == "NX_UINT64"
         assert NX_POSINT(1).to_dict()["@dtype"] == "NX_UINT64"
+        assert NX_INT8([0, 1]).to_dict()["@dtype"] == "NX_INT8[]"
         assert NX_BOOLEAN(True).to_dict()["@dtype"] == "NX_BOOLEAN"
 
     def test_datetime_written_as_iso_char(self):
@@ -142,10 +144,40 @@ class TestReferences:
         root = _Outer(inner=_Inner())
         root.default = NXreference(root.inner)
         root.finalize()
-        assert root.to_nexus_dict()["@default"] == "/inner"
+        d = root.to_nexus_dict()
+        assert d["@default"] == "/inner"
+        assert "@target" not in d["inner"]
 
-    def test_reference_as_child_becomes_link(self):
-        root = _Outer(inner=_Inner())
+    def test_reference_as_child_becomes_link_and_stamps_target(self):
+        root = _Outer(inner=_Inner(), inners={"other": _Inner()})
         root.extra_fields["alias"] = NXreference(root.inner)
         root.finalize()
-        assert root.to_nexus_dict()["alias"] == {"@link": "/inner"}
+        d = root.to_nexus_dict()
+        assert d["alias"] == {"@link": "/inner"}
+        assert d["inner"]["@target"] == "/inner"
+        assert "@target" not in d["other"]
+
+    def test_dataset_reference_stamps_target_on_field_and_extra_field(self):
+        inner = _Inner(reading=NX_FLOAT(1.5))
+        inner.extra_fields["aux"] = NX_INT(7)
+        root = _Outer(inner=inner)
+        root.extra_fields["r_link"] = NXreference(inner, "reading")
+        root.extra_fields["a_link"] = NXreference(inner, "aux")
+        root.finalize()
+        d = root.to_nexus_dict()
+        assert d["r_link"] == {"@link": "/inner/reading"}
+        assert d["a_link"] == {"@link": "/inner/aux"}
+        assert d["inner"]["reading"]["@target"] == "/inner/reading"
+        assert d["inner"]["aux"]["@target"] == "/inner/aux"
+
+    def test_repeated_references_stamp_canonical_target_once(self):
+        inner = _Inner(reading=NX_FLOAT(2.0))
+        root = _Outer(inner=inner)
+        root.extra_fields["link1"] = NXreference(inner, "reading")
+        root.extra_fields["link2"] = NXreference(inner, "reading")
+        root.extra_groups["g1"] = NXreference(inner)
+        root.extra_groups["g2"] = NXreference(inner)
+        root.finalize()
+        d = root.to_nexus_dict()
+        assert d["inner"]["@target"] == "/inner"
+        assert d["inner"]["reading"]["@target"] == "/inner/reading"

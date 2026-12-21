@@ -88,6 +88,12 @@ class NX_INT(NXdtype):
 
 
 @dataclass
+class NX_INT8(NXdtype):
+    value: NXIntValue | Placeholder | None = None
+    nx_dtype = "NX_INT8"
+
+
+@dataclass
 class NX_UINT(NXdtype):
     value: NXIntValue | Placeholder | None = None
     nx_dtype = "NX_UINT64"
@@ -130,5 +136,7 @@ class NX_DATE_TIME(NXdtype):
 
 
 # Generic numeric type
-NX_NUMBER: TypeAlias = NX_INT | NX_UINT | NX_POSINT | NX_FLOAT
-NX_CHAR_OR_NUMBER: TypeAlias = NX_CHAR | NX_INT | NX_UINT | NX_POSINT | NX_FLOAT
+NX_NUMBER: TypeAlias = NX_INT | NX_INT8 | NX_UINT | NX_POSINT | NX_FLOAT
+NX_CHAR_OR_NUMBER: TypeAlias = (
+    NX_CHAR | NX_INT | NX_INT8 | NX_UINT | NX_POSINT | NX_FLOAT
+)
