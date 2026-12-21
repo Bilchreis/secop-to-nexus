@@ -33,7 +33,7 @@ One SEC node per file:
 /entry                        NXentry       title, start_time, end_time, duration
 /entry/instrument             NXinstrument  name = equipment_id, description
     firmware                  NXprogram     node firmware
-    secop_description         NXnote        raw describe message (JSON)
+    secop_description         NXcollection  raw describe message (JSON)
     <module>                  NXsensor      Readable
                               NXactuator    Writable / Drivable
                               NXcollection  anything else (e.g. Communicator)
@@ -44,7 +44,9 @@ One SEC node per file:
         data                  NXdata        plot of value over time
 /entry/sample                 NXsample      only if a module's meaning belongs to the sample
     <quantity>_env            NXenvironment links to the sensors/actuators
-    <quantity>_log            link to the log of the most important measuring module
+    temperature               link to temperature value dataset (avoids deprecated temperature_log)
+    magnetic_field            link to magnetic_field NXlog (avoids deprecated magnetic_field_log)
+    <quantity>_log            link to the log of other measuring modules
 ```
 
 Every module with a numeric `value` gets one `NXdata` group `data` next to its
@@ -56,19 +58,22 @@ sample's main quantity, e.g. the highest-importance `temperature` module, and
 otherwise the first module with a plot, so viewers such as h5web or NeXpy open
 a useful plot directly.
 
-Only parameters that change over time become an `NXlog`. A parameter whose
-recorded value never changed (including one recorded only once) is written as a
-plain field named like the parameter (`target`, `_gastype`, `status` and
-`status_text`). The field keeps the units and the `@secop_*` attributes and
-carries the time the value was first recorded in `@timestamp` (ISO 8601) and
-the parameter description in `@description`. A parameter named like a field
-NeXus already defines for the group (e.g. `name`, `type`) keeps its `NXlog`. A
-module whose `value` is such a field gets no plot, and the sample then links
-the field as `<quantity>` instead of `<quantity>_log`.
+Only parameters that change over time become a log group (`NXlog` for numeric
+values, or `NXcollection` for JSON-encoded structured/ragged values). A
+parameter whose recorded value never changed (including one recorded only once)
+is written as a plain field named like the parameter (`target`, `_gastype`,
+`status` and `status_text`). The field keeps the units and the `@secop_*`
+attributes and carries the time the value was first recorded in `@timestamp`
+(ISO 8601) and the parameter description in `@description`. A parameter named
+like a field NeXus already defines for the group (e.g. `name`, `type`), or a
+non-float `value` on an `NXsensor` (where `NXsensor/value` is defined as
+`NX_FLOAT`), keeps its log group. A module whose `value` never changed gets no
+plot, and the sample then links the field as `<quantity>` when collapsed.
 
 String and blob parameters that do change (typically the status text) are not
-written at all, because `NXlog` is defined for numbers. Structured values
-stored as JSON are kept.
+written at all, because `NXlog` is defined for numbers. Changing structured
+values stored as JSON are kept in an `NXcollection` (`<param>_log`) with `time`
+and `value` datasets.
 
 Node and module properties go to the matching NeXus fields:
 
@@ -100,7 +105,7 @@ datainfo as JSON in `@secop_datainfo`.
 |---|---|
 | double, scaled | NX_FLOAT (scaled values converted to physical values) |
 | int, enum | NX_INT (enum: `@secop_enum` name→code map) |
-| bool | NX_BOOLEAN |
+| bool | `NX_BOOLEAN` for constant fields; `NX_INT8` (`0`/`1`) in `NXlog` |
 | string, blob | NX_CHAR (blob stays base64) |
 | array of numbers/bools/enums | 2D array, one row per timestamp |
 | tuple, struct, other arrays, ragged arrays, types frappy can't parse | NX_CHAR, one JSON string per timestamp (`@secop_encoding = "json"`) |
